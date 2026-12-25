@@ -5,7 +5,9 @@ Start command: gunicorn app:app
 Environment variable: BOT_TOKEN
 """
 import hashlib
+import math
 import os
+import random
 import re
 import threading
 from urllib.parse import quote, quote_plus
@@ -77,7 +79,74 @@ def send_song(chat_id, track_id):
        files={"audio": ("song.mp3", bytes(data), "audio/mpeg")})
 
 
+# Tiny neural net: one layer that learns which words mean which mood
+TRAIN = {
+    "happy": "happy glad great excited joy good fun sunny smile хорошо xursand",
+    "sad": "sad cry lonely hurt miss broken down bad upset грустно xafa",
+    "chill": "chill calm relax tired sleep study rain quiet stress спокойно",
+    "energetic": "energy gym workout run party dance hype angry power fast",
+    "romantic": "love romantic crush date heart kiss girlfriend boyfriend sevgi",
+}
+MOODS = list(TRAIN)
+DATA = [(w, m) for m in MOODS for w in TRAIN[m].split()]
+weights = {w: [0.0] * len(MOODS) for w, _ in DATA}
+
+
+def predict(words):
+    scores = [sum(weights[w][i] for w in words) for i in range(len(MOODS))]
+    exps = [math.exp(x) for x in scores]
+    return [e / sum(exps) for e in exps]
+
+
+for _ in range(30):  # training
+    for word, mood in DATA:
+        for i, p in enumerate(predict([word])):
+            weights[word][i] += 0.5 * ((MOODS[i] == mood) - p)
+
+
+def find_mood(text):
+    words = [w for w in re.findall(r"\w+", text.lower()) if w in weights]
+    if not words:
+        return None
+    probs = predict(words)
+    return MOODS[probs.index(max(probs))]
+
+
+def show(chat_id, tracks, title, count=8):
+    tracks = [t for t in tracks if t.get("is_streamable", True)
+              and not t.get("is_stream_gated")]
+    if not tracks:
+        say(chat_id, "I found nothing. Try other words.")
+        return
+    tracks = random.sample(tracks, min(count, len(tracks)))
+    rows = [[{"text": f"{t['user']['name']} - {t['title']}"[:64],
+              "callback_data": t["id"]}] for t in tracks]
+    say(chat_id, title, reply_markup={"inline_keyboard": rows})
+
+
+ASK = {"mood": "How do you feel?", "recommend": "What style or artist do you like?",
+       "playlist": "What is the playlist for?", "findsong": "Type the words you remember."}
+pending = {}  # chat_id -> command waiting for text
+
+
+def skill(chat_id, name, text):
+    if name == "findsong":
+        url = "https://www.google.com/search?q=" + quote_plus(text + " song lyrics")
+        say(chat_id, "Tap to find the song from those words:",
+            reply_markup={"inline_keyboard": [[{"text": "Search lyrics", "url": url}]]})
+    elif name == "recommend":
+        show(chat_id, audius("/tracks/search", query=text), "You might like these:", 5)
+    else:
+        mood = find_mood(text)
+        query = mood or text
+        title = f"Songs for a {mood} mood:" if mood else "Here are some songs:"
+        show(chat_id, audius("/tracks/search", query=query), title,
+             10 if name == "playlist" else 5)
+
+
 MENU = {"start": "Start the bot", "search": "Find a song",
+        "mood": "Songs for how you feel", "recommend": "Song ideas",
+        "playlist": "10 songs for any occasion", "findsong": "Find a song by its words",
         "help": "All commands", "about": "Where music comes from"}
 HELP = "Send a song or artist name, or use:\n" + "\n".join(
     f"/{k} - {v}" for k, v in MENU.items())
@@ -97,6 +166,14 @@ def handle(update):
     if text.startswith("/"):
         first, _, rest = text.partition(" ")
         command = first.split("@")[0].lower()
+        pending.pop(chat_id, None)
+        if command[1:] in ASK:
+            if rest.strip():
+                skill(chat_id, command[1:], rest.strip())
+            else:
+                pending[chat_id] = command[1:]
+                say(chat_id, ASK[command[1:]])
+            return
         if command == "/search" and rest.strip():
             search(chat_id, rest.strip())
         elif command == "/search":
@@ -106,6 +183,8 @@ def handle(update):
                          "use the YouTube Music or Spotify buttons.")
         else:
             say(chat_id, HELP)
+    elif chat_id in pending:
+        skill(chat_id, pending.pop(chat_id), text)
     elif re.search(r"(instagram\.com|tiktok\.com|youtube\.com|youtu\.be)/", text, re.I):
         say(chat_id, "Sorry, I can't download videos from links.")
     elif text.lower().strip("!. ") in {"hi", "hello", "hey", "salom", "привет"}:
